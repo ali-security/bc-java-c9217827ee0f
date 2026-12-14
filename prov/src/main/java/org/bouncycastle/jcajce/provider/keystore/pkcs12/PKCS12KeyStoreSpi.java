@@ -6,6 +6,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.math.BigInteger;
+import java.security.AccessControlException;
+import java.security.AccessController;
 import java.security.InvalidAlgorithmParameterException;
 import java.security.InvalidKeyException;
 import java.security.Key;
@@ -18,6 +21,7 @@ import java.security.NoSuchAlgorithmException;
 import java.security.NoSuchProviderException;
 import java.security.Principal;
 import java.security.PrivateKey;
+import java.security.PrivilegedAction;
 import java.security.Provider;
 import java.security.PublicKey;
 import java.security.SecureRandom;
@@ -110,6 +114,10 @@ public class PKCS12KeyStoreSpi
 
     private static final int SALT_SIZE = 20;
     private static final int MIN_ITERATIONS = 1024;
+
+    private static final BigInteger DEFAULT_MAX_IT_COUNT = BigInteger.valueOf(5000000);
+
+    private static final String PKCS12_MAX_IT_COUNT_PROPERTY = "org.bouncycastle.pkcs12.max_it_count";
 
     private static final DefaultSecretKeyProvider keySizeProvider = new DefaultSecretKeyProvider();
 
@@ -609,7 +617,7 @@ public class PKCS12KeyStoreSpi
                     algorithm.getId());
                 PBEParameterSpec defParams = new PBEParameterSpec(
                     pbeParams.getIV(),
-                    pbeParams.getIterations().intValue());
+                    validateIterationCount(pbeParams.getIterations()));
 
                 SecretKey k = keyFact.generateSecret(pbeSpec);
 
@@ -654,7 +662,7 @@ public class PKCS12KeyStoreSpi
             SecretKeyFactory keyFact =  helper.createSecretKeyFactory(algorithm);
             PBEParameterSpec defParams = new PBEParameterSpec(
                 pbeParams.getIV(),
-                pbeParams.getIterations().intValue());
+                validateIterationCount(pbeParams.getIterations()));
 
             Cipher cipher = helper.createCipher(algorithm);
 
@@ -691,7 +699,7 @@ public class PKCS12KeyStoreSpi
                 SecretKeyFactory keyFact = helper.createSecretKeyFactory(algorithm.getId());
                 PBEParameterSpec defParams = new PBEParameterSpec(
                     pbeParams.getIV(),
-                    pbeParams.getIterations().intValue());
+                    validateIterationCount(pbeParams.getIterations()));
                 BCPBEKey key = (BCPBEKey)keyFact.generateSecret(pbeSpec);
 
                 key.setTryWrongPKCS12Zero(wrongPKCS12Zero);
@@ -737,11 +745,11 @@ public class PKCS12KeyStoreSpi
 
         if (func.isDefaultPrf())
         {
-            key = keyFact.generateSecret(new PBEKeySpec(password, func.getSalt(), func.getIterationCount().intValue(), keySizeProvider.getKeySize(encScheme)));
+            key = keyFact.generateSecret(new PBEKeySpec(password, func.getSalt(), validateIterationCount(func.getIterationCount()), keySizeProvider.getKeySize(encScheme)));
         }
         else
         {
-            key = keyFact.generateSecret(new PBKDF2KeySpec(password, func.getSalt(), func.getIterationCount().intValue(), keySizeProvider.getKeySize(encScheme), func.getPrf()));
+            key = keyFact.generateSecret(new PBKDF2KeySpec(password, func.getSalt(), validateIterationCount(func.getIterationCount()), keySizeProvider.getKeySize(encScheme), func.getPrf()));
         }
 
         Cipher cipher = Cipher.getInstance(alg.getEncryptionScheme().getAlgorithm().getId());
@@ -761,6 +769,58 @@ public class PKCS12KeyStoreSpi
             cipher.init(mode, key, new GOST28147ParameterSpec(gParams.getEncryptionParamSet(), gParams.getIV()));
         }
         return cipher;
+    }
+
+    /*
+     * Check a PKCS#12 iteration count read from a file: it must not be negative, fit in an int and
+     * not be greater than org.bouncycastle.pkcs12.max_it_count (default 5000000) - otherwise a crafted
+     * PFX can force up to 2^31 - 1 rounds of key derivation (CVE-2026-13586).
+     */
+    private static int validateIterationCount(BigInteger ic)
+    {
+        if (ic.signum() < 0)
+        {
+            throw new IllegalStateException("negative iteration count found");
+        }
+        if (ic.bitLength() > 31)
+        {
+            throw new IllegalStateException("iteration counts >= 2^31 are not suppported");
+        }
+
+        BigInteger max = getMaxIterationCount();
+        if (ic.compareTo(max) > 0)
+        {
+            throw new IllegalStateException("iteration count " + ic + " greater than " + max);
+        }
+
+        return ic.intValue();
+    }
+
+    private static BigInteger getMaxIterationCount()
+    {
+        String value;
+        try
+        {
+            // required if security manager has been installed.
+            value = (String)AccessController.doPrivileged(new PrivilegedAction()
+            {
+                public Object run()
+                {
+                    return System.getProperty(PKCS12_MAX_IT_COUNT_PROPERTY);
+                }
+            });
+        }
+        catch (AccessControlException e)
+        {
+            value = null;
+        }
+
+        if (value == null)
+        {
+            return DEFAULT_MAX_IT_COUNT;
+        }
+
+        return new BigInteger(value.trim());
     }
 
     public void engineLoad(
@@ -801,16 +861,19 @@ public class PKCS12KeyStoreSpi
 
         if (bag.getMacData() != null)           // check the mac code
         {
-            MacData mData = bag.getMacData();
-            DigestInfo dInfo = mData.getMac();
-            AlgorithmIdentifier algId = dInfo.getAlgorithmId();
-            byte[] salt = mData.getSalt();
-            int itCount = mData.getIterationCount().intValue();
-
-            byte[] data = ((ASN1OctetString)info.getContent()).getOctets();
-
             try
             {
+                // Reading the MAC parameters (iteration count, content octets) can throw
+                // unchecked exceptions on malformed input; keep them inside engineLoad's
+                // declared IOException by parsing them under the same guard as the MAC itself.
+                MacData mData = bag.getMacData();
+                DigestInfo dInfo = mData.getMac();
+                AlgorithmIdentifier algId = dInfo.getAlgorithmId();
+                byte[] salt = mData.getSalt();
+                int itCount = validateIterationCount(mData.getIterationCount());
+
+                byte[] data = ((ASN1OctetString)info.getContent()).getOctets();
+
                 byte[] res = calculatePbeMac(algId.getAlgorithm(), salt, itCount, password, false, data);
                 byte[] dig = dInfo.getDigest();
 
