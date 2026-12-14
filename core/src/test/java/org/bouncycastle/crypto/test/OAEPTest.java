@@ -11,12 +11,16 @@ import org.bouncycastle.asn1.pkcs.RSAPrivateKey;
 import org.bouncycastle.asn1.pkcs.RSAPublicKey;
 import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
 import org.bouncycastle.crypto.AsymmetricBlockCipher;
+import org.bouncycastle.crypto.AsymmetricCipherKeyPair;
+import org.bouncycastle.crypto.AsymmetricCipherKeyPairGenerator;
 import org.bouncycastle.crypto.InvalidCipherTextException;
 import org.bouncycastle.crypto.digests.SHA1Digest;
 import org.bouncycastle.crypto.digests.SHA256Digest;
 import org.bouncycastle.crypto.encodings.OAEPEncoding;
 import org.bouncycastle.crypto.engines.RSAEngine;
+import org.bouncycastle.crypto.generators.RSAKeyPairGenerator;
 import org.bouncycastle.crypto.params.ParametersWithRandom;
+import org.bouncycastle.crypto.params.RSAKeyGenerationParameters;
 import org.bouncycastle.crypto.params.RSAKeyParameters;
 import org.bouncycastle.crypto.params.RSAPrivateCrtKeyParameters;
 import org.bouncycastle.util.encoders.Hex;
@@ -780,8 +784,12 @@ public class OAEPTest
         oaepVecTest(1027, 5, pubParam, privParam, seed_1027_5, input_1027_5, output_1027_5);
         oaepVecTest(1027, 6, pubParam, privParam, seed_1027_6, input_1027_6, output_1027_6);
 
+        testForHighByteError("invalidCiphertextOaepTest 1024", 1024);
+
+        testForUniformDecodingErrors("invalidEncodingOaepTest 1024", 1024);
+
         //
-        // OAEP - public encrypt, private decrypt  differring hashes
+        // OAEP - public encrypt, private decrypt, differing hashes
         //
         AsymmetricBlockCipher cipher = new OAEPEncoding(new RSAEngine(), new SHA256Digest(), new SHA1Digest(), new byte[10]);
 
@@ -820,6 +828,244 @@ public class OAEPTest
                 fail("mixed digest failed decoding");
             }
         }
+    }
+
+    private void testForHighByteError(String label, int keySizeBits) throws Exception
+    {
+        // draw a key of the size asked
+        BigInteger e = BigInteger.ONE.shiftLeft(16).add(BigInteger.ONE);
+
+        AsymmetricCipherKeyPairGenerator kpGen = new RSAKeyPairGenerator();
+
+        kpGen.init(new RSAKeyGenerationParameters(e, new SecureRandom(), keySizeBits, 100));
+
+        AsymmetricCipherKeyPair kp = kpGen.generateKeyPair();
+
+        AsymmetricBlockCipher cipher = new OAEPEncoding(new RSAEngine());
+
+        // obtain a known good ciphertext
+        cipher.init(true, new ParametersWithRandom(kp.getPublic(), new VecRand(seed)));
+        byte[] m = { 42 };
+        byte[] c = cipher.processBlock(m, 0, m.length);
+        int keySizeBytes = (keySizeBits+7)>>>3;
+        if (c.length!=keySizeBytes)
+        {
+            fail(label + " failed ciphertext size");
+        }
+
+        BigInteger n  = ((RSAPrivateCrtKeyParameters)kp.getPrivate()).getModulus();
+
+        // decipher
+        cipher.init(false, kp.getPrivate());
+        byte[] r = cipher.processBlock(c, 0, keySizeBytes);
+        if (r.length!=1 || r[0]!=42)
+        {
+            fail(label + " failed first decryption of test message");
+        }
+
+        // decipher again
+        r = cipher.processBlock(c, 0, keySizeBytes);
+        if (r.length!=1 || r[0]!=42)
+        {
+            fail(label + " failed second decryption of test message");
+        }
+
+        // check hapazard incorrect ciphertexts
+        for(int i=keySizeBytes*8; --i>=0;)
+        {
+            c[i>>>3] ^= 1<<(i&7);
+            boolean ko = true;
+            try
+            {
+                BigInteger cV = new BigInteger(1, c);
+
+                // don't pass in c if it will be rejected trivially
+                if (cV.compareTo(n) < 0)
+                {
+                    r = cipher.processBlock(c, 0, keySizeBytes);
+                }
+                else
+                {
+                    ko = false; // size errors are picked up at start
+                }
+            }
+            catch (InvalidCipherTextException exception)
+            {
+                ko = false;
+            }
+            if (ko)
+            {
+                fail(label + " invalid ciphertext caused no exception");
+            }
+            c[i>>>3] ^= 1<<(i&7);
+        }
+    }
+
+    /*
+     * Every malformed OAEP encoding must be rejected with the same exception - distinct
+     * failure messages (or early exits) give an attacker a decryption oracle (CVE-2020-26939).
+     */
+    private void testForUniformDecodingErrors(String label, int keySizeBits) throws Exception
+    {
+        BigInteger e = BigInteger.ONE.shiftLeft(16).add(BigInteger.ONE);
+
+        AsymmetricCipherKeyPairGenerator kpGen = new RSAKeyPairGenerator();
+
+        kpGen.init(new RSAKeyGenerationParameters(e, new SecureRandom(), keySizeBits, 100));
+
+        AsymmetricCipherKeyPair kp = kpGen.generateKeyPair();
+
+        RSAKeyParameters pubKey = (RSAKeyParameters)kp.getPublic();
+        BigInteger n = pubKey.getModulus();
+        int k = (n.bitLength() + 7) / 8;
+
+        SHA1Digest digest = new SHA1Digest();
+        byte[] lHash = new byte[digest.getDigestSize()];
+        digest.doFinal(lHash, 0);
+
+        int hLen = lHash.length;
+        int dbLen = k - 1 - hLen;
+        byte[] msg = { 42 };
+
+        AsymmetricBlockCipher cipher = new OAEPEncoding(new RSAEngine());
+
+        cipher.init(false, kp.getPrivate());
+
+        // a hand-built conforming encoding must decrypt
+        byte[] block = findOaepBlock(createDataBlock(lHash, dbLen, (byte)0x01, msg), hLen, n, 0x00, 0xff);
+        byte[] r = cipher.processBlock(rawEncrypt(pubKey, block), 0, k);
+        if (!areEqual(msg, r))
+        {
+            fail(label + " failed decryption of hand-built encoding");
+        }
+
+        // a conforming encoding with a leading zero octet (short RSA output) must decrypt
+        block = findOaepBlock(createDataBlock(lHash, dbLen, (byte)0x01, msg), hLen, n, 0x00, 0x00);
+        r = cipher.processBlock(rawEncrypt(pubKey, block), 0, k);
+        if (!areEqual(msg, r))
+        {
+            fail(label + " failed decryption of encoding with leading zero");
+        }
+
+        // wrong label hash
+        byte[] badHash = new byte[hLen];
+        System.arraycopy(lHash, 0, badHash, 0, hLen);
+        badHash[0] ^= 1;
+        block = findOaepBlock(createDataBlock(badHash, dbLen, (byte)0x01, msg), hLen, n, 0x00, 0xff);
+        checkForDecodingError(label + " wrong hash", cipher, rawEncrypt(pubKey, block));
+
+        // wrong separator octet
+        block = findOaepBlock(createDataBlock(lHash, dbLen, (byte)0x02, msg), hLen, n, 0x00, 0xff);
+        checkForDecodingError(label + " wrong separator", cipher, rawEncrypt(pubKey, block));
+
+        // no separator at all - only zero octets after the label hash
+        block = findOaepBlock(createDataBlock(lHash, dbLen, (byte)0x01, null), hLen, n, 0x00, 0xff);
+        checkForDecodingError(label + " missing separator", cipher, rawEncrypt(pubKey, block));
+
+        // RSA output with a non-zero leading octet, laid out so that it is a valid
+        // encoding if the leading octet is (wrongly) taken as part of the masked seed
+        block = findOaepBlock(createDataBlock(lHash, dbLen + 1, (byte)0x01, msg), hLen, n, 0x01, 0xff);
+        checkForDecodingError(label + " non-zero leading octet", cipher, rawEncrypt(pubKey, block));
+    }
+
+    private void checkForDecodingError(String label, AsymmetricBlockCipher cipher, byte[] c)
+    {
+        try
+        {
+            cipher.processBlock(c, 0, c.length);
+
+            fail(label + " invalid encoding accepted");
+        }
+        catch (InvalidCipherTextException e)
+        {
+            if (!"data wrong".equals(e.getMessage()))
+            {
+                fail(label + " distinguishable failure: " + e.getMessage());
+            }
+        }
+    }
+
+    private static byte[] rawEncrypt(RSAKeyParameters pubKey, byte[] block)
+    {
+        RSAEngine rsa = new RSAEngine();
+
+        rsa.init(true, pubKey);
+
+        return rsa.processBlock(block, 0, block.length);
+    }
+
+    private static byte[] createDataBlock(byte[] lHash, int dbLen, byte separator, byte[] msg)
+    {
+        byte[] db = new byte[dbLen];
+
+        System.arraycopy(lHash, 0, db, 0, lHash.length);
+        if (msg != null)
+        {
+            System.arraycopy(msg, 0, db, dbLen - msg.length, msg.length);
+            db[dbLen - msg.length - 1] = separator;
+        }
+
+        return db;
+    }
+
+    /*
+     * mask db with a deterministic seed, returning maskedSeed || maskedDB, picking the first
+     * seed for which the leading octet lies in [minFirst, maxFirst] and the block is below n.
+     */
+    private static byte[] findOaepBlock(byte[] db, int hLen, BigInteger n, int minFirst, int maxFirst)
+    {
+        byte[] seed = new byte[hLen];
+
+        for (int count = 0; count < 100000; count++)
+        {
+            seed[0] = (byte)(count >>> 16);
+            seed[1] = (byte)(count >>> 8);
+            seed[2] = (byte)count;
+
+            byte[] block = new byte[hLen + db.length];
+
+            byte[] mask = mgf1(seed, 0, hLen, db.length);
+            for (int i = 0; i != db.length; i++)
+            {
+                block[hLen + i] = (byte)(db[i] ^ mask[i]);
+            }
+
+            mask = mgf1(block, hLen, db.length, hLen);
+            for (int i = 0; i != hLen; i++)
+            {
+                block[i] = (byte)(seed[i] ^ mask[i]);
+            }
+
+            int first = block[0] & 0xff;
+            if (first >= minFirst && first <= maxFirst && new BigInteger(1, block).compareTo(n) < 0)
+            {
+                return block;
+            }
+        }
+
+        throw new IllegalStateException("no suitable OAEP block found");
+    }
+
+    private static byte[] mgf1(byte[] z, int zOff, int zLen, int length)
+    {
+        SHA1Digest digest = new SHA1Digest();
+        byte[] hashBuf = new byte[digest.getDigestSize()];
+        byte[] mask = new byte[length];
+
+        for (int counter = 0; counter * hashBuf.length < length; counter++)
+        {
+            digest.update(z, zOff, zLen);
+            digest.update((byte)(counter >>> 24));
+            digest.update((byte)(counter >>> 16));
+            digest.update((byte)(counter >>> 8));
+            digest.update((byte)counter);
+            digest.doFinal(hashBuf, 0);
+
+            int off = counter * hashBuf.length;
+            System.arraycopy(hashBuf, 0, mask, off, Math.min(hashBuf.length, length - off));
+        }
+
+        return mask;
     }
 
     public static void main(
