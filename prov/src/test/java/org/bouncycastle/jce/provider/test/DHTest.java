@@ -7,10 +7,13 @@ import java.io.ObjectOutputStream;
 import java.math.BigInteger;
 import java.security.AlgorithmParameterGenerator;
 import java.security.AlgorithmParameters;
+import java.security.InvalidKeyException;
 import java.security.Key;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
+import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.Security;
 import java.security.interfaces.ECPrivateKey;
@@ -950,6 +953,59 @@ public class DHTest
         }
     }
 
+    private void testInvalidPublicKey()
+        throws Exception
+    {
+        // CVE-2016-1000346: the other party's DH public key must be validated before it is used
+        // with our private key.
+        BigInteger one = BigInteger.valueOf(1);
+
+        KeyPairGenerator keyGen = KeyPairGenerator.getInstance("DH", "BC");
+
+        keyGen.initialize(new DHParameterSpec(p512, g512));
+
+        KeyPair kp = keyGen.generateKeyPair();
+
+        KeyFactory kFact = KeyFactory.getInstance("DH", "BC");
+
+        BigInteger[] badYs = new BigInteger[]{ BigInteger.valueOf(0), one, p512.subtract(one), p512 };
+        for (int i = 0; i < badYs.length; ++i)
+        {
+            PublicKey badKey = kFact.generatePublic(new DHPublicKeySpec(badYs[i], p512, g512));
+
+            KeyAgreement keyAgreement = KeyAgreement.getInstance("DH", "BC");
+
+            keyAgreement.init(kp.getPrivate());
+
+            try
+            {
+                keyAgreement.doPhase(badKey, true);
+                fail("DH KeyAgreement accepted invalid public key Y " + badYs[i]);
+            }
+            catch (InvalidKeyException e)
+            {
+                // expected
+            }
+        }
+
+        // a shared key of 1 must also be refused
+        PrivateKey degenerate = kFact.generatePrivate(new DHPrivateKeySpec(p512.subtract(one), p512, g512));
+
+        KeyAgreement keyAgreement = KeyAgreement.getInstance("DH", "BC");
+
+        keyAgreement.init(degenerate);
+
+        try
+        {
+            keyAgreement.doPhase(kp.getPublic(), true);
+            fail("DH KeyAgreement accepted a shared key of 1");
+        }
+        catch (InvalidKeyException e)
+        {
+            // expected
+        }
+    }
+
     public void performTest()
         throws Exception
     {
@@ -978,6 +1034,7 @@ public class DHTest
         testInitialise();
         testSmallSecret();
         testConfig();
+        testInvalidPublicKey();
     }
 
     public static void main(
