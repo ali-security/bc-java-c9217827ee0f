@@ -7,6 +7,8 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.security.AccessControlException;
+import java.security.AccessController;
 import java.security.Key;
 import java.security.KeyFactory;
 import java.security.KeyStoreException;
@@ -14,6 +16,7 @@ import java.security.KeyStoreSpi;
 import java.security.NoSuchAlgorithmException;
 import java.security.NoSuchProviderException;
 import java.security.PrivateKey;
+import java.security.PrivilegedAction;
 import java.security.Provider;
 import java.security.PublicKey;
 import java.security.SecureRandom;
@@ -78,6 +81,9 @@ public class BcKeyStoreSpi
 
     private static final String KEY_CIPHER = "PBEWithSHAAnd3-KeyTripleDES-CBC";
 
+    // Opt in to handling legacy version 0/1 stores (see engineLoad() and Version1).
+    private static final String BKS_ENABLE_V1 = "org.bouncycastle.bks.enable_v1";
+
     //
     // generic object types
     //
@@ -105,6 +111,32 @@ public class BcKeyStoreSpi
     public BcKeyStoreSpi(int version)
     {
         this.version = version;
+    }
+
+    /*
+     * Version 0/1 stores derive the HMAC integrity key at only the digest size in bits (a 16-bit
+     * key for SHA-1), which is brute-forceable offline (CVE-2026-59651), so they are only handled
+     * when the org.bouncycastle.bks.enable_v1 system property is set to "true".
+     */
+    private static boolean isV1Enabled()
+    {
+        try
+        {
+            // required if security manager has been installed.
+            String value = (String)AccessController.doPrivileged(new PrivilegedAction()
+            {
+                public Object run()
+                {
+                    return System.getProperty(BKS_ENABLE_V1);
+                }
+            });
+
+            return "true".equalsIgnoreCase(value);
+        }
+        catch (AccessControlException e)
+        {
+            return false;
+        }
     }
 
     private class StoreEntry
@@ -855,6 +887,14 @@ public class BcKeyStoreSpi
             {
                 throw new IOException("Wrong version of key store.");
             }
+            // version 0/1 stores derive a 16-bit HMAC integrity key (the v2 branch below passes
+            // getMacSize() * 8, the legacy branch passes only getMacSize()), which is
+            // brute-forceable offline. The version field is read from the untrusted file, so only
+            // honour a downgraded version when the caller has explicitly opted in to v1 handling.
+            if (!isV1Enabled())
+            {
+                throw new IOException("BKS version 1 keystore not supported (set " + BKS_ENABLE_V1 + " to read legacy stores)");
+            }
         }
 
         int saltLength = dIn.readInt();
@@ -1121,6 +1161,10 @@ public class BcKeyStoreSpi
         public Version1()
         {
             super(1);
+            if (!isV1Enabled())
+            {
+                 throw new IllegalStateException("BKS-V1 not enabled");
+            }
         }
     }
 }
