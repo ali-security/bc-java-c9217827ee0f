@@ -1,6 +1,10 @@
 package org.bouncycastle.jcajce.provider.symmetric;
 
 import java.io.IOException;
+import java.math.BigInteger;
+import java.security.AccessControlException;
+import java.security.AccessController;
+import java.security.PrivilegedAction;
 import java.security.spec.AlgorithmParameterSpec;
 import java.security.spec.InvalidParameterSpecException;
 
@@ -15,9 +19,51 @@ import org.bouncycastle.jcajce.provider.util.AlgorithmProvider;
 
 public class PBEPKCS12
 {
+    private static final int DEFAULT_MAX_ITERATION_COUNT = 10000000;
+
+    private static final String PBE_MAX_ITERATION_COUNT_PROPERTY = "org.bouncycastle.pbe.max_iteration_count";
+
     private PBEPKCS12()
     {
 
+    }
+
+    /*
+     * Upper bound on the PBE iteration count, as for PBKDF2: set by
+     * org.bouncycastle.pbe.max_iteration_count, default 10,000,000.
+     */
+    private static int getMaxIterationCount()
+    {
+        String value;
+        try
+        {
+            // required if security manager has been installed.
+            value = (String)AccessController.doPrivileged(new PrivilegedAction()
+            {
+                public Object run()
+                {
+                    return System.getProperty(PBE_MAX_ITERATION_COUNT_PROPERTY);
+                }
+            });
+        }
+        catch (AccessControlException e)
+        {
+            value = null;
+        }
+
+        if (value != null)
+        {
+            try
+            {
+                return Integer.parseInt(value.trim());
+            }
+            catch (NumberFormatException e)
+            {
+                // fall back to the default
+            }
+        }
+
+        return DEFAULT_MAX_ITERATION_COUNT;
     }
 
     public static class AlgParams
@@ -80,7 +126,31 @@ public class PBEPKCS12
             byte[] params)
             throws IOException
         {
-            this.params = PKCS12PBEParams.getInstance(ASN1Primitive.fromByteArray(params));
+            PKCS12PBEParams pbeParams = PKCS12PBEParams.getInstance(ASN1Primitive.fromByteArray(params));
+
+            checkIterationCount(pbeParams.getIterations());
+
+            this.params = pbeParams;
+        }
+
+        /**
+         * The iteration count comes from an untrusted encoding (the parameters of a PBES1 or PKCS#12 PBE
+         * AlgorithmIdentifier) and drives the derivation before anything can be verified, so it is bounded as
+         * PBEPBKDF2 bounds its own, and a negative or beyond-int value is rejected rather than narrowed.
+         */
+        private static void checkIterationCount(BigInteger iterationCount)
+            throws IOException
+        {
+            if (iterationCount.signum() < 0 || iterationCount.bitLength() > 31)
+            {
+                throw new IOException("invalid iteration count (" + iterationCount + ")");
+            }
+
+            int maxIT = getMaxIterationCount();
+            if (iterationCount.intValue() > maxIT)
+            {
+                throw new IOException("iteration count (" + iterationCount + ") greater than " + maxIT);
+            }
         }
 
         protected void engineInit(
