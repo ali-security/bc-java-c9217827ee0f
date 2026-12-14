@@ -414,6 +414,61 @@ public class ECIESTest
         }
     }
 
+    // Regression for CVE-2016-1000345: in block cipher mode the MAC must be checked before the
+    // final (padding checking) decryption step, otherwise a tampered ciphertext is rejected with a
+    // padding error rather than a MAC error and the engine acts as a padding oracle.
+    private void doPaddingOracleTest(AsymmetricCipherKeyPair p1, AsymmetricCipherKeyPair p2)
+        throws Exception
+    {
+        IESEngine i1 = new IESEngine(
+                       new ECDHBasicAgreement(),
+                       new KDF2BytesGenerator(new SHA1Digest()),
+                       new HMac(new SHA1Digest()),
+                       new PaddedBufferedBlockCipher(new CBCBlockCipher(new TwofishEngine())));
+        IESEngine i2 = new IESEngine(
+                       new ECDHBasicAgreement(),
+                       new KDF2BytesGenerator(new SHA1Digest()),
+                       new HMac(new SHA1Digest()),
+                       new PaddedBufferedBlockCipher(new CBCBlockCipher(new TwofishEngine())));
+        byte[] d = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
+        byte[] e = new byte[] { 8, 7, 6, 5, 4, 3, 2, 1 };
+        CipherParameters p = new ParametersWithIV(new IESWithCipherParameters(d, e, 64, 128), TWOFISH_IV);
+
+        i1.init(true, p1.getPrivate(), p2.getPublic(), p);
+        i2.init(false, p2.getPrivate(), p1.getPublic(), p);
+
+        byte[] message = Hex.decode("1234567890abcdef1234567890abcdef");
+
+        byte[] out1 = i1.processBlock(message, 0, message.length);
+
+        if (!areEqual(i2.processBlock(out1, 0, out1.length), message))
+        {
+            fail("padding oracle test: decryption failed");
+        }
+
+        // every corrupted byte (ciphertext or tag) must be reported as a MAC failure, never as a padding failure
+        byte[] tmp = new byte[out1.length];
+        for (int i = 0; i != out1.length; i++)
+        {
+            System.arraycopy(out1, 0, tmp, 0, tmp.length);
+            tmp[i] = (byte)~tmp[i];
+
+            try
+            {
+                i2.processBlock(tmp, 0, tmp.length);
+
+                fail("padding oracle test: decrypted corrupted data at " + i);
+            }
+            catch (InvalidCipherTextException ex)
+            {
+                if (!"invalid MAC".equals(ex.getMessage()))
+                {
+                    fail("padding oracle test: corrupted byte " + i + " not rejected by MAC check: " + ex.getMessage());
+                }
+            }
+        }
+    }
+
     public void performTest()
         throws Exception
     {
@@ -443,6 +498,7 @@ public class ECIESTest
         AsymmetricCipherKeyPair p2 = eGen.generateKeyPair();
 
         doTest(p1, p2);
+        doPaddingOracleTest(p1, p2);
 
         doEphemeralTest(null, false);
         doEphemeralTest(null, true);
