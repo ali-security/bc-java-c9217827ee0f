@@ -1,6 +1,8 @@
 package org.bouncycastle.jce.provider.test;
 
 import org.bouncycastle.asn1.DEROctetString;
+import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.asn1.x500.style.RFC4519Style;
 import org.bouncycastle.asn1.x509.GeneralName;
 import org.bouncycastle.asn1.x509.GeneralSubtree;
 import org.bouncycastle.jce.provider.PKIXNameConstraintValidator;
@@ -214,6 +216,191 @@ public class PKIXNameConstraintsTest
             uriintersect);
         testConstraints(GeneralName.iPAddress, testIP, testIPIsConstraint,
             testIPIsNotConstraint, ip1, ip2, ipunion, ipintersect);
+        testNameConstraintBypasses();
+    }
+
+    private void testNameConstraintBypasses()
+        throws Exception
+    {
+        // An RFC 1034 root-label trailing dot must not let a host escape an excluded rfc822Name,
+        // URI or dNSName subtree.
+        checkExcludedTrailingDot(GeneralName.rfc822Name, "bank.com", "ceo@bank.com.");
+        checkExcludedTrailingDot(GeneralName.rfc822Name, "ceo@bank.com", "ceo@bank.com.");
+        checkExcludedTrailingDot(GeneralName.rfc822Name, ".bank.com", "ceo@mail.bank.com.");
+        checkExcludedTrailingDot(GeneralName.uniformResourceIdentifier, "competitor.example", "https://competitor.example./");
+        checkExcludedTrailingDot(GeneralName.uniformResourceIdentifier, ".competitor.example", "https://www.competitor.example./");
+        checkExcludedTrailingDot(GeneralName.dNSName, "bank.com", "bank.com.");
+        checkExcludedTrailingDot(GeneralName.dNSName, "bank.com", "www.bank.com.");
+
+        // an empty label (second trailing dot, doubled dot, leading dot) is refused, not canonicalised
+        checkExcludedTrailingDot(GeneralName.rfc822Name, "bank.com", "ceo@bank.com..");
+        checkExcludedTrailingDot(GeneralName.uniformResourceIdentifier, "competitor.example", "https://competitor.example../");
+        checkExcludedTrailingDot(GeneralName.dNSName, "bank.com", "bank.com..");
+        checkExcludedTrailingDot(GeneralName.dNSName, "bank.com", "www..bank.com");
+        // a tested mailbox with more than one '@' is ambiguous and refused
+        checkExcludedTrailingDot(GeneralName.rfc822Name, "excluded.example.com", "\"user@evil.com\"@excluded.example.com");
+        isTrue("a mailbox with more than one '@' must be refused by default",
+            isExcluded(emailName("bank.com"), emailName("\"a@b\"@other.com")));
+        // the org.bouncycastle.x509.allow_lenient_rfc822_name property opts back in to the old parsing
+        System.setProperty("org.bouncycastle.x509.allow_lenient_rfc822_name", "true");
+        try
+        {
+            isTrue("lenient rfc822Name parsing must accept a mailbox with more than one '@'",
+                !isExcluded(emailName("bank.com"), emailName("\"a@b\"@other.com")));
+        }
+        finally
+        {
+            System.getProperties().remove("org.bouncycastle.x509.allow_lenient_rfc822_name");
+        }
+
+        // under a permitted subtree, one trailing dot is accepted and an empty label is refused
+        PKIXNameConstraintValidator p = new PKIXNameConstraintValidator();
+        p.intersectPermittedSubtree(new GeneralSubtree(new GeneralName(GeneralName.rfc822Name, "bank.com")));
+        p.checkPermitted(new GeneralName(GeneralName.rfc822Name, "ceo@bank.com."));
+        try
+        {
+            p.checkPermitted(new GeneralName(GeneralName.rfc822Name, "ceo@bank.com.."));
+            fail("empty-label host must not be permitted");
+        }
+        catch (PKIXNameConstraintValidatorException e)
+        {
+            // expected
+        }
+
+        // a host that is not in the excluded subtree is still accepted
+        PKIXNameConstraintValidator v = new PKIXNameConstraintValidator();
+        v.addExcludedSubtree(new GeneralSubtree(new GeneralName(GeneralName.rfc822Name, "bank.com")));
+        v.checkExcluded(new GeneralName(GeneralName.rfc822Name, "ceo@notbank.com."));
+
+        // A directoryName permitted constraint must match as an INITIAL PREFIX of the subject
+        // (RFC 5280 4.2.1.10), not as a subsequence at an arbitrary offset. Prepending an RDN ahead
+        // of the permitted sequence must not satisfy the constraint.
+        GeneralName permittedDN = new GeneralName(GeneralName.directoryName,
+            new X500Name(RFC4519Style.INSTANCE, "ou=permittedSubtree1, o=Test Certificates 2011, c=US"));
+        GeneralName prefixSubject = new GeneralName(GeneralName.directoryName,
+            new X500Name(RFC4519Style.INSTANCE, "cn=Valid DN nameConstraints EE Certificate Test1, ou=permittedSubtree1, o=Test Certificates 2011, c=US"));
+        GeneralName prependedSubject = new GeneralName(GeneralName.directoryName,
+            new X500Name(RFC4519Style.INSTANCE, "cn=Valid DN nameConstraints EE Certificate Test1, ou=permittedSubtree1, o=Test Certificates 2011, c=US, o=Injected"));
+
+        isTrue("prefix subject must be permitted", isPermitted(permittedDN, prefixSubject));
+        isTrue("subject with an RDN prepended before the permitted sequence must NOT be permitted",
+            !isPermitted(permittedDN, prependedSubject));
+
+        testEmptyLabelRefused();
+    }
+
+    /**
+     * Only the single root-label dot of RFC 1034 sec. 3.1 is canonicalized away. A host carrying any
+     * other empty label - a second trailing dot, a doubled dot, a leading dot - is not a name
+     * RFC 5280 sec. 4.2.1.6 admits, and stripping the extra dots would decide on the caller's behalf
+     * that "example.com.." names example.com. It is refused instead, in both directions, so it can
+     * neither escape an excluded subtree nor be admitted by a permitted one.
+     */
+    private void testEmptyLabelRefused() throws Exception
+    {
+        // dNSName: every shape of empty label is refused, whichever domain the name appears to carry.
+        isTrue("two trailing dots must be refused",
+            isExcluded(dnsName("example.com"), dnsName("example.com..")));
+        isTrue("three trailing dots must be refused",
+            isExcluded(dnsName("example.com"), dnsName("example.com...")));
+        isTrue("a doubled inner dot must be refused",
+            isExcluded(dnsName("example.com"), dnsName("foo..example.com")));
+        isTrue("a leading dot must be refused",
+            isExcluded(dnsName("example.com"), dnsName(".example.com")));
+        isTrue("a sibling domain with an empty label must be refused too",
+            isExcluded(dnsName("example.com"), dnsName("notexample.com..")));
+
+        // the permitted direction refuses it as well, so canonicalizing has not admitted anything new.
+        isTrue("an empty label must not be permitted",
+            !isPermitted(dnsName("example.com"), dnsName("example.com..")));
+        isTrue("a well-formed name is still permitted",
+            isPermitted(dnsName("example.com"), dnsName("example.com.")));
+
+        // rfc822Name and URI share the guard, applied to the host.
+        isTrue("two trailing dots on a mail host must be refused",
+            isExcluded(emailName("bank.com"), emailName("ceo@bank.com..")));
+        isTrue("two trailing dots on a URI host must be refused",
+            isExcluded(uriName("competitor.example"), uriName("https://competitor.example../")));
+
+        // the guard is scoped to the host: a quoted local part may legally carry a doubled dot.
+        isTrue("a doubled dot in a quoted local part must not be refused, and the host still matches",
+            isExcluded(emailName("bank.com"), emailName("\"a..b\"@bank.com")));
+
+        // a bare "." is the root label, not an empty one, and is left alone.
+        isTrue("a bare root label must not be refused", !isExcluded(dnsName("example.com"), dnsName(".")));
+
+        // nothing is refused where no constraint of that type is in force.
+        isTrue("an empty label is immaterial with no dNSName constraint",
+            !isExcluded(emailName("bank.com"), dnsName("example.com..")));
+    }
+
+    private void checkExcludedTrailingDot(int nameType, String excluded, String name)
+        throws Exception
+    {
+        PKIXNameConstraintValidator v = new PKIXNameConstraintValidator();
+        v.addExcludedSubtree(new GeneralSubtree(new GeneralName(nameType, excluded)));
+        try
+        {
+            v.checkExcluded(new GeneralName(nameType, name));
+            fail("trailing-dot name " + name + " must be caught by the excluded " + excluded + " subtree");
+        }
+        catch (PKIXNameConstraintValidatorException e)
+        {
+            // expected
+        }
+    }
+
+    private boolean isPermitted(GeneralName constraint, GeneralName name)
+    {
+        PKIXNameConstraintValidator v = new PKIXNameConstraintValidator();
+        v.intersectPermittedSubtree(new GeneralSubtree(constraint));
+        try
+        {
+            v.checkPermitted(name);
+            return true;
+        }
+        catch (PKIXNameConstraintValidatorException e)
+        {
+            return false;
+        }
+    }
+
+    private boolean isExcluded(GeneralName constraint, GeneralName name)
+    {
+        PKIXNameConstraintValidator v = new PKIXNameConstraintValidator();
+        v.addExcludedSubtree(new GeneralSubtree(constraint));
+        try
+        {
+            v.checkExcluded(name);
+            return false;
+        }
+        catch (PKIXNameConstraintValidatorException e)
+        {
+            return true;
+        }
+    }
+
+    private GeneralName dnsName(String name)
+    {
+        return new GeneralName(GeneralName.dNSName, name);
+    }
+
+    private GeneralName emailName(String name)
+    {
+        return new GeneralName(GeneralName.rfc822Name, name);
+    }
+
+    private GeneralName uriName(String name)
+    {
+        return new GeneralName(GeneralName.uniformResourceIdentifier, name);
+    }
+
+    private void isTrue(String message, boolean condition)
+    {
+        if (!condition)
+        {
+            fail(message);
+        }
     }
 
     /**
