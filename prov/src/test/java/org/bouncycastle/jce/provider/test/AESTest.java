@@ -4,18 +4,30 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
 import java.security.Key;
 import java.security.Security;
+import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
 
 import javax.crypto.Cipher;
 import javax.crypto.CipherInputStream;
 import javax.crypto.CipherOutputStream;
+import javax.crypto.CipherSpi;
+import javax.crypto.MacSpi;
 import javax.crypto.NoSuchPaddingException;
 import javax.crypto.spec.IvParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
 import org.bouncycastle.asn1.nist.NISTObjectIdentifiers;
+import org.bouncycastle.crypto.BlockCipher;
+import org.bouncycastle.crypto.engines.AESEngine;
+import org.bouncycastle.crypto.engines.AESFastEngine;
 import org.bouncycastle.crypto.prng.FixedSecureRandom;
+import org.bouncycastle.jcajce.provider.symmetric.AES;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.bouncycastle.util.encoders.Hex;
 
@@ -336,6 +348,94 @@ public class AESTest
         }
     }
 
+    /**
+     * CVE-2016-1000339: the provider's AES ciphers and MACs must be backed by
+     * AESEngine, not by AESFastEngine whose large T-tables leak key material
+     * through cache-timing.
+     */
+    private void engineTest()
+        throws Exception
+    {
+        Class[] spis = AES.class.getDeclaredClasses();
+        int     checked = 0;
+
+        for (int i = 0; i != spis.length; i++)
+        {
+            Class spi = spis[i];
+            int   mods = spi.getModifiers();
+
+            if (!Modifier.isPublic(mods) || Modifier.isAbstract(mods)
+                || !(CipherSpi.class.isAssignableFrom(spi) || MacSpi.class.isAssignableFrom(spi)))
+            {
+                continue;
+            }
+
+            List engines = new ArrayList();
+
+            collectBlockCiphers(spi.newInstance(), new IdentityHashMap(), engines);
+
+            if (engines.contains(AESFastEngine.class))
+            {
+                fail(spi.getName() + " uses AESFastEngine");
+            }
+            if (!engines.contains(AESEngine.class))
+            {
+                fail(spi.getName() + " not backed by AESEngine");
+            }
+
+            checked++;
+        }
+
+        if (checked == 0)
+        {
+            fail("no AES cipher or MAC implementations found");
+        }
+    }
+
+    private static void collectBlockCiphers(Object obj, Map visited, List engines)
+        throws IllegalAccessException
+    {
+        if (obj == null || visited.containsKey(obj))
+        {
+            return;
+        }
+        visited.put(obj, obj);
+
+        Class clazz = obj.getClass();
+        if (clazz.isArray())
+        {
+            if (!clazz.getComponentType().isPrimitive())
+            {
+                Object[] elements = (Object[])obj;
+                for (int i = 0; i != elements.length; i++)
+                {
+                    collectBlockCiphers(elements[i], visited, engines);
+                }
+            }
+            return;
+        }
+
+        if (obj instanceof BlockCipher)
+        {
+            engines.add(clazz);
+        }
+
+        for (Class c = clazz; c != null && c.getName().startsWith("org.bouncycastle."); c = c.getSuperclass())
+        {
+            Field[] fields = c.getDeclaredFields();
+            for (int i = 0; i != fields.length; i++)
+            {
+                Field field = fields[i];
+                if (Modifier.isStatic(field.getModifiers()) || field.getType().isPrimitive())
+                {
+                    continue;
+                }
+                field.setAccessible(true);
+                collectBlockCiphers(field.get(obj), visited, engines);
+            }
+        }
+    }
+
     public void performTest()
         throws Exception
     {
@@ -411,6 +511,8 @@ public class AESTest
         ccmTest();
         gcmTest();
         ocbTest();
+
+        engineTest();
     }
 
     public static void main(

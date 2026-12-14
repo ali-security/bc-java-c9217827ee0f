@@ -1,5 +1,6 @@
 package org.bouncycastle.crypto.test;
 
+import java.lang.reflect.Field;
 import java.security.SecureRandom;
 
 import org.bouncycastle.crypto.BlockCipher;
@@ -388,6 +389,75 @@ public class AESTest
         }
     }
 
+    /**
+     * CVE-2016-1000339: the final round must read from a per-instance copy of the
+     * S-box (S when encrypting, Si when decrypting) rather than only the shared
+     * static table, and the engine must stay correct when switched between directions.
+     */
+    private void instanceSBoxTest()
+        throws Exception
+    {
+        KeyParameter key = new KeyParameter(Hex.decode("000102030405060708090a0b0c0d0e0f"));
+        byte[]       plain = Hex.decode("00112233445566778899aabbccddeeff");
+        byte[]       expected = Hex.decode("69c4e0d86a7b0430d8cdb78070b4c55a");
+        byte[]       buf = new byte[16];
+
+        Field sField = AESEngine.class.getDeclaredField("s");
+        Field encField = AESEngine.class.getDeclaredField("S");
+        Field decField = AESEngine.class.getDeclaredField("Si");
+
+        sField.setAccessible(true);
+        encField.setAccessible(true);
+        decField.setAccessible(true);
+
+        byte[] encBox = (byte[])encField.get(null);
+        byte[] decBox = (byte[])decField.get(null);
+
+        AESEngine engine = new AESEngine();
+        AESEngine other = new AESEngine();
+
+        engine.init(true, key);
+        other.init(true, key);
+
+        byte[] s = (byte[])sField.get(engine);
+        if (s == null || s == encBox || !areEqual(s, encBox))
+        {
+            fail("encryption S-box is not a per-instance copy");
+        }
+        if (s == sField.get(other))
+        {
+            fail("S-box copy shared between engine instances");
+        }
+
+        engine.processBlock(plain, 0, buf, 0);
+        if (!areEqual(expected, buf))
+        {
+            fail("encryption failed with per-instance S-box");
+        }
+
+        engine.init(false, key);
+
+        s = (byte[])sField.get(engine);
+        if (s == null || s == decBox || !areEqual(s, decBox))
+        {
+            fail("decryption S-box is not a per-instance copy");
+        }
+
+        engine.processBlock(expected, 0, buf, 0);
+        if (!areEqual(plain, buf))
+        {
+            fail("decryption failed with per-instance S-box");
+        }
+
+        engine.init(true, key);
+
+        engine.processBlock(plain, 0, buf, 0);
+        if (!areEqual(expected, buf))
+        {
+            fail("encryption failed after re-initialisation");
+        }
+    }
+
     public void performTest()
         throws Exception
     {
@@ -432,6 +502,8 @@ public class AESTest
         testNullCFB();
 
         skipTest();
+
+        instanceSBoxTest();
     }
 
     public static void main(
