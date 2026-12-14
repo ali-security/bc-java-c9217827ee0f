@@ -245,6 +245,44 @@ public class DSATest
         }
     }
 
+    /**
+     * The exponent used to calculate r must be blinded with a random multiple of q so that
+     * the timing of the modular exponentiation does not leak information about k (CVE-2016-1000341).
+     */
+    private void testRandomizedExponent()
+        throws Exception
+    {
+        byte[] kData = Hex.decode("1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF12345678");
+        FixedSecureRandom k = new FixedSecureRandom(new byte[][] { kData, Hex.decode("01") });
+
+        DSAPublicKeySpec pubSpec = new DSAPublicKeySpec(
+            PRIVATE_KEY.getG().modPow(PRIVATE_KEY.getX(), PRIVATE_KEY.getP()),
+            PRIVATE_KEY.getP(),
+            PRIVATE_KEY.getQ(),
+            PRIVATE_KEY.getG());
+        KeyFactory kFact = KeyFactory.getInstance("DSA", "BC");
+        PrivateKey privKey = kFact.generatePrivate(PRIVATE_KEY);
+        PublicKey pubKey = kFact.generatePublic(pubSpec);
+        Signature sig = Signature.getInstance("DSA", "BC");
+        byte[] msg = Strings.toByteArray("Hello");
+
+        sig.initSign(privKey, k);
+        sig.update(msg);
+
+        byte[] sigBytes = sig.sign();
+
+        isTrue("exponent randomizer not drawn - k not blinded", k.isExhausted());
+
+        BigInteger r = PRIVATE_KEY.getG().modPow(new BigInteger(1, kData), PRIVATE_KEY.getP()).mod(PRIVATE_KEY.getQ());
+
+        isTrue("blinded r component wrong", r.equals(derDecode(sigBytes)[0]));
+
+        sig.initVerify(pubKey);
+        sig.update(msg);
+
+        isTrue("blinded sig failed to verify", sig.verify(sigBytes));
+    }
+
     private static byte[] sequence(byte[] body)
     {
         return tlv(0x30, new byte[] { (byte)body.length }, body);
@@ -1168,6 +1206,7 @@ public class DSATest
         testDSA2Parameters();
         testModified();
         testMalleableEncodings();
+        testRandomizedExponent();
     }
 
     protected BigInteger[] derDecode(
